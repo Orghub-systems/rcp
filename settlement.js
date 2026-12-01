@@ -315,6 +315,7 @@
   }
 
   async function addAdminDashboard(ctx) {
+    if (!document.querySelector('.tabs .tab.active[data-tab="dashboard"]')) return;
     if (document.getElementById('rcpSettlementAdminCard')) return;
     const tabs = document.querySelector('.tabs [data-tab="dashboard"]')?.closest('.tabs');
     if (!tabs) return;
