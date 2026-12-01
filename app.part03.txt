@@ -15,15 +15,33 @@ le === 'employee');
 
   function adminTimeContent() {
     const employees = state.members.filter(m => m.role === 'employee');
-    const monthName = new Intl.DateTimeFormat('pl-PL', { timeZone: activeTimezone(), month: 'long', year: 'numeric' }).format(new Date());
+    const monthKeys = adminAvailableMonthKeys();
+    if (!state.adminTimeMonthKey || !monthKeys.includes(state.adminTimeMonthKey)) {
+      state.adminTimeMonthKey = monthKeys[0] || adminMonthKey();
+    }
+
+    const monthKey = state.adminTimeMonthKey;
+    const monthName = adminMonthLabel(monthKey);
+    const isCurrentMonth = monthKey === adminMonthKey();
+    const monthSelect = `
+      <div class="field rcp-time-month-field">
+        <label for="adminTimeMonthSelect">Miesiąc</label>
+        <select id="adminTimeMonthSelect" class="select">
+          ${monthKeys.map(key => `<option value="${key}" ${key === monthKey ? 'selected' : ''}>${esc(adminMonthLabel(key))}</option>`).join('')}
+        </select>
+      </div>`;
 
     if (!state.adminTimeMemberId) {
       return `<div class="card">
-        <div class="section-head"><div><h3>Czas pracy</h3><div class="muted small">Wybierz pracownika, aby zobaczyć jego wpisy · ${esc(monthName)}</div></div><button id="addSessionBtn" class="btn btn-dark">+ Wpis</button></div>
+        <div class="section-head">
+          <div><h3>Czas pracy</h3><div class="muted small">Wybierz pracownika, aby zobaczyć jego wpisy · ${esc(monthName)}</div></div>
+          <button id="addSessionBtn" class="btn btn-dark">+ Wpis</button>
+        </div>
+        ${monthSelect}
         <div class="rcp-time-employee-grid">${employees.length ? employees.map(member => {
           const current = memberCurrent(member.id);
-          const total = memberMonth(member.id);
-          const sessions = state.adminSessions.filter(s => s.member_id === member.id);
+          const total = memberMonth(member.id, monthKey);
+          const sessions = state.adminSessions.filter(s => s.member_id === member.id && adminMonthKey(s.started_at) === monthKey);
           const days = new Set(sessions.map(s => localDateKey(new Date(s.started_at)))).size;
           const initials = `${(member.first_name || '?').charAt(0)}${(member.last_name || '').charAt(0)}`.toUpperCase();
           return `<button type="button" class="rcp-time-employee-card ${member.active ? '' : 'is-inactive'}" data-time-member="${member.id}">
@@ -43,22 +61,23 @@ le === 'employee');
       return adminTimeContent();
     }
 
-    const sessions = state.adminSessions.filter(s => s.member_id === member.id);
-    const total = memberMonth(member.id);
+    const sessions = state.adminSessions.filter(s => s.member_id === member.id && adminMonthKey(s.started_at) === monthKey);
+    const total = memberMonth(member.id, monthKey);
     const days = new Set(sessions.map(s => localDateKey(new Date(s.started_at)))).size;
     const current = memberCurrent(member.id);
 
-    return `<div class="card rcp-time-detail-card">
+    return `<div class="card rcp-time-detail-card" data-time-month="${monthKey}">
       <div class="rcp-time-detail-head">
         <button type="button" class="btn btn-light" data-time-back>← Pracownicy</button>
         <button id="addSessionBtn" class="btn btn-dark">+ Wpis</button>
       </div>
+      ${monthSelect}
       <div class="rcp-time-person-head">
         <div>
           <h3>${esc(member.first_name)} ${esc(member.last_name || '')}</h3>
-          <div class="muted small">${esc(monthName)} · ${current ? 'obecnie pracuje' : 'nie pracuje'}</div>
+          <div class="muted small">${esc(monthName)} · ${isCurrentMonth ? (current ? 'obecnie pracuje' : 'nie pracuje') : 'miesiąc archiwalny'}</div>
         </div>
-        <div class="member-status" style="color:${current ? 'var(--green)' : 'var(--muted)'}"><span class="dot"></span>${current ? 'PRACUJE' : 'NIE PRACUJE'}</div>
+        ${isCurrentMonth ? `<div class="member-status" style="color:${current ? 'var(--green)' : 'var(--muted)'}"><span class="dot"></span>${current ? 'PRACUJE' : 'NIE PRACUJE'}</div>` : ''}
       </div>
       <div class="rcp-time-summary">
         <div class="stat"><div class="stat-label">Dni pracy</div><div class="stat-value">${days}</div></div>
@@ -109,6 +128,10 @@ le === 'employee');
   function bindAdminActions() {
     document.getElementById('addEmployeeBtn')?.addEventListener('click', openAddEmployee);
     document.getElementById('addSessionBtn')?.addEventListener('click', () => openAddSession(state.adminTimeMemberId || ''));
+    document.getElementById('adminTimeMonthSelect')?.addEventListener('change', e => {
+      state.adminTimeMonthKey = e.currentTarget.value || adminMonthKey();
+      renderAdmin();
+    });
     document.querySelectorAll('[data-credentials]').forEach(b => b.addEventListener('click', () => openEmployeeCredentials(b.dataset.credentials)));
     document.querySelectorAll('[data-time-member]').forEach(b => b.addEventListener('click', () => { state.adminTimeMemberId = b.dataset.timeMember; renderAdmin(); }));
     document.querySelector('[data-time-back]')?.addEventListener('click', () => { state.adminTimeMemberId = null; renderAdmin(); });
