@@ -1,4 +1,4 @@
-const CACHE = 'rcp-shell-v24';
+const CACHE = 'rcp-shell-v25';
 const SHELL = [
   './',
   './index.html',
