@@ -28,6 +28,7 @@
     adminSessions: [],
     adminTab: 'dashboard',
     adminTimeMemberId: null,
+    adminTimeMonthKey: null,
     busy: false,
     timerHandle: null
   };
@@ -106,6 +107,7 @@
     state.platformOrganizations = [];
     state.view = 'organization';
     state.adminTimeMemberId = null;
+    state.adminTimeMonthKey = null;
   }
 
   async function loadIdentity() {
