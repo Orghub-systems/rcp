@@ -119,10 +119,9 @@ find(m => m.id === memberId);
 
   async function loadAdminData() {
     const orgId = state.membership.organization_id;
-    const monthStart = thisMonthStartIso();
     const [membersRes, sessionsRes] = await Promise.all([
       db.from('organization_members').select('*').eq('organization_id', orgId).order('active', { ascending: false }).order('first_name'),
-      db.from('work_sessions_with_earnings').select('*').eq('organization_id', orgId).gte('started_at', monthStart).order('started_at', { ascending: false })
+      db.from('work_sessions_with_earnings').select('*').eq('organization_id', orgId).order('started_at', { ascending: false })
     ]);
     if (membersRes.error) throw membersRes.error;
     if (sessionsRes.error) throw sessionsRes.error;
@@ -139,16 +138,48 @@ find(m => m.id === memberId);
     }
   }
 
+  function adminMonthKey(iso = new Date().toISOString()) {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: activeTimezone(),
+      year: 'numeric',
+      month: '2-digit'
+    }).formatToParts(new Date(iso));
+    const year = parts.find(p => p.type === 'year')?.value || '';
+    const month = parts.find(p => p.type === 'month')?.value || '';
+    return year && month ? `${year}-${month}` : '';
+  }
+
+  function adminMonthLabel(key) {
+    if (!key) return '';
+    return new Intl.DateTimeFormat('pl-PL', {
+      timeZone: 'UTC',
+      month: 'long',
+      year: 'numeric'
+    }).format(new Date(`${key}-15T12:00:00Z`));
+  }
+
+  function adminAvailableMonthKeys() {
+    const keys = new Set([adminMonthKey()]);
+    state.adminSessions.forEach(s => {
+      const key = adminMonthKey(s.started_at);
+      if (key) keys.add(key);
+    });
+    return [...keys].sort().reverse();
+  }
+
   function adminMetrics() {
     const employees = state.members.filter(m => m.role === 'employee' && m.active);
     const open = state.adminSessions.filter(s => !s.ended_at);
     const today = localDateKey(new Date());
+    const currentMonth = adminMonthKey();
     let todayMinutes = 0;
     let monthEarnings = 0;
     for (const s of state.adminSessions) {
       const mins = durationMinutes(s.started_at, s.ended_at || Date.now());
       if (localDateKey(new Date(s.started_at)) === today) todayMinutes += mins;
-      if (s.hourly_rate != null) monthEarnings += (mins / 60) * Number(s.hourly_rate);
+      if (adminMonthKey(s.started_at) === currentMonth && s.hourly_rate != null) {
+        monthEarnings += (mins / 60) * Number(s.hourly_rate);
+      }
     }
     return { employees: employees.length, open: open.length, todayMinutes, monthEarnings };
   }
@@ -157,8 +188,8 @@ find(m => m.id === memberId);
     return state.adminSessions.find(s => s.member_id === memberId && !s.ended_at) || null;
   }
 
-  function memberMonth(memberId) {
-    const list = state.adminSessions.filter(s => s.member_id === memberId);
+  function memberMonth(memberId, monthKey = adminMonthKey()) {
+    const list = state.adminSessions.filter(s => s.member_id === memberId && adminMonthKey(s.started_at) === monthKey);
     return list.reduce((acc, s) => {
       const mins = durationMinutes(s.started_at, s.ended_at || Date.now());
       acc.minutes += mins;
@@ -186,7 +217,10 @@ find(m => m.id === memberId);
     bindTopbar();
     document.querySelectorAll('[data-tab]').forEach(b => b.addEventListener('click', () => {
       const nextTab = b.dataset.tab;
-      if (nextTab === 'time' && state.adminTab !== 'time') state.adminTimeMemberId = null;
+      if (nextTab === 'time' && state.adminTab !== 'time') {
+        state.adminTimeMemberId = null;
+        state.adminTimeMonthKey = state.adminTimeMonthKey || adminMonthKey();
+      }
       if (nextTab !== 'time') state.adminTimeMemberId = null;
       state.adminTab = nextTab;
       renderAdmin();
