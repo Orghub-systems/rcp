@@ -123,9 +123,8 @@
     const ids = list.map(m => m.id);
     let vacations = [];
     if (ids.length) {
-      const from = monthStartKey(ctx.timeZone);
       const rows = await request(
-        `vacation_requests?select=id,member_id,starts_on,ends_on,created_at&member_id=in.(${ids.join(',')})&ends_on=gte.${from}&order=starts_on.asc,created_at.asc`
+        `vacation_requests?select=id,member_id,starts_on,ends_on,created_at&member_id=in.(${ids.join(',')})&order=starts_on.asc,created_at.asc`
       );
       vacations = Array.isArray(rows) ? rows : [];
     }
@@ -257,7 +256,9 @@
 
     const today = todayKey(ctx.timeZone);
     const byId = new Map(data.employees.map(m => [m.id, m]));
-    const rows = [...data.vacations]
+    const monthStart = `${today.slice(0, 7)}-01`;
+    const rows = data.vacations
+      .filter(v => v.ends_on >= monthStart)
       .sort((a, b) => a.starts_on.localeCompare(b.starts_on))
       .map(v => {
         const m = byId.get(v.member_id);
@@ -333,7 +334,15 @@
     if (!list) return;
     list.querySelectorAll('.rcp-time-vacation-row').forEach(el => el.remove());
 
-    const vacations = data.vacations.filter(v => v.member_id === memberId);
+    const monthKey = detail.dataset.timeMonth || todayKey(ctx.timeZone).slice(0, 7);
+    const [monthYear, monthNumber] = monthKey.split('-').map(Number);
+    const monthStart = `${monthKey}-01`;
+    const monthEnd = new Date(Date.UTC(monthYear, monthNumber, 0)).toISOString().slice(0, 10);
+    const vacations = data.vacations.filter(v =>
+      v.member_id === memberId &&
+      v.ends_on >= monthStart &&
+      v.starts_on <= monthEnd
+    );
     if (vacations.length && list.children.length === 1 && list.firstElementChild?.classList.contains('muted')) list.innerHTML = '';
 
     list.querySelectorAll('.rcp-time-session-row').forEach(row => { row.dataset.sortKey = parseRowDate(row); });
