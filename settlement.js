@@ -140,6 +140,10 @@
     return `${MONTH_NAMES[month - 1]} ${year}`;
   }
 
+  function settlementMonthKey(row) {
+    return String(row.settlement_month || row.settlement_date || '').slice(0, 7);
+  }
+
   function memberMonthKeys(memberId, data, timeZone) {
     const keys = new Set([currentMonthKey(timeZone)]);
     data.sessions
@@ -148,7 +152,7 @@
     data.vacationDays.filter(s => s.member_id === memberId).forEach(s => keys.add(String(s.vacation_date || '').slice(0, 7)));
     data.settlements
       .filter(s => s.member_id === memberId)
-      .forEach(s => keys.add(String(s.settlement_date || '').slice(0, 7)));
+      .forEach(s => keys.add(settlementMonthKey(s)));
     return [...keys].filter(Boolean).sort().reverse();
   }
 
@@ -156,7 +160,7 @@
     const keys = new Set([currentMonthKey(timeZone)]);
     data.sessions.forEach(s => keys.add(monthKeyFromIso(s.started_at, timeZone)));
     data.vacationDays.forEach(s => keys.add(String(s.vacation_date || '').slice(0, 7)));
-    data.settlements.forEach(s => keys.add(String(s.settlement_date || '').slice(0, 7)));
+    data.settlements.forEach(s => keys.add(settlementMonthKey(s)));
     return [...keys].filter(Boolean).sort().reverse();
   }
 
@@ -224,7 +228,7 @@
       [employees, sessions, settlements, vacationDays] = await Promise.all([
         api(`organization_members?select=id,user_id,first_name,last_name,active&organization_id=eq.${encodeURIComponent(ctx.membership.organization_id)}&role=eq.employee&order=first_name.asc,last_name.asc`),
         apiAll(`work_sessions_with_earnings?select=id,member_id,earnings,started_at,ended_at&organization_id=eq.${encodeURIComponent(ctx.membership.organization_id)}&order=started_at.desc`),
-        apiAll(`employee_settlements?select=id,member_id,settlement_date,settlement_type,amount,note,created_by,created_at&order=settlement_date.desc,created_at.desc`),
+        apiAll(`employee_settlements?select=id,member_id,settlement_date,settlement_month,settlement_type,amount,note,created_by,created_at&order=settlement_date.desc,created_at.desc`),
         apiAll(`vacation_days_with_earnings?select=member_id,vacation_date,vacation_hours,hourly_rate,earnings,work_conflict&organization_id=eq.${encodeURIComponent(ctx.membership.organization_id)}&order=vacation_date.desc,member_id.asc`)
       ]);
     } else {
@@ -237,7 +241,7 @@
       }];
       [sessions, settlements, vacationDays] = await Promise.all([
         apiAll(`work_sessions_with_earnings?select=id,member_id,earnings,started_at,ended_at&member_id=eq.${encodeURIComponent(ctx.membership.id)}&order=started_at.desc`),
-        apiAll(`employee_settlements?select=id,member_id,settlement_date,settlement_type,amount,note,created_by,created_at&member_id=eq.${encodeURIComponent(ctx.membership.id)}&order=settlement_date.desc,created_at.desc`),
+        apiAll(`employee_settlements?select=id,member_id,settlement_date,settlement_month,settlement_type,amount,note,created_by,created_at&member_id=eq.${encodeURIComponent(ctx.membership.id)}&order=settlement_date.desc,created_at.desc`),
         apiAll(`vacation_days_with_earnings?select=member_id,vacation_date,vacation_hours,hourly_rate,earnings,work_conflict&member_id=eq.${encodeURIComponent(ctx.membership.id)}&order=vacation_date.desc`)
       ]);
     }
@@ -267,7 +271,7 @@
     const earned = workEarned + vacationEarned;
     const own = data.settlements.filter(s =>
       s.member_id === memberId &&
-      (!monthKey || String(s.settlement_date || '').startsWith(monthKey))
+      (!monthKey || settlementMonthKey(s) === monthKey)
     );
     const advances = own.filter(s => s.settlement_type === 'advance').reduce((sum, s) => sum + Number(s.amount || 0), 0);
     const payouts = own.filter(s => s.settlement_type === 'payout').reduce((sum, s) => sum + Number(s.amount || 0), 0);
@@ -486,7 +490,7 @@
     const monthsHtml = monthKeys.map(key => {
       const summary = summarizeMember(memberId, data, key, ctx.timeZone);
       const history = data.settlements
-        .filter(s => s.member_id === memberId && String(s.settlement_date || '').startsWith(key))
+        .filter(s => s.member_id === memberId && settlementMonthKey(s) === key)
         .sort((a, b) => String(b.settlement_date).localeCompare(String(a.settlement_date)) || String(b.created_at).localeCompare(String(a.created_at)));
 
       const historyHtml = history.map(row => {
@@ -495,7 +499,7 @@
           <div class="rcp-settlement-history-row">
             <div>
               <div class="row-title">${esc(typeLabel(row.settlement_type))} · ${fmtMoney(row.amount)}</div>
-              <div class="row-sub">${dateLabel(row.settlement_date)} · wprowadził: ${own ? 'Ty' : 'druga strona'}</div>
+              <div class="row-sub">Data przekazania: ${dateLabel(row.settlement_date)} · za ${esc(monthLabel(settlementMonthKey(row)))} · wprowadził: ${own ? 'Ty' : 'druga strona'}</div>
               ${row.note ? `<div class="row-sub">${esc(row.note)}</div>` : ''}
             </div>
           </div>`;
@@ -565,7 +569,7 @@
             <div>
               <b>${esc(typeLabel(row.settlement_type))}: ${fmtMoney(row.amount)}</b>
               ${ctx.membership.role === 'admin' ? `<div class="row-sub">${esc(employeeName(member))}</div>` : ''}
-              <div class="row-sub">wprowadził: ${own ? 'Ty' : 'druga strona'}${row.note ? ' · ' + esc(row.note) : ''}</div>
+              <div class="row-sub">Za ${esc(monthLabel(settlementMonthKey(row)))} · wprowadził: ${own ? 'Ty' : 'druga strona'}${row.note ? ' · ' + esc(row.note) : ''}</div>
             </div>
           </div>`;
       }).join('');
@@ -627,8 +631,16 @@
     wrap.innerHTML = `
       <div class="dialog" style="max-width:520px">
         <h3 style="margin-top:0">${esc(typeLabel(type))}</h3>
-        <div class="muted small" style="margin-bottom:12px">Data: ${dateLabel(dayKey)}</div>
         ${memberField}
+        <div class="field">
+          <label for="rcpSettlementDate">Data przekazania pieniędzy</label>
+          <input id="rcpSettlementDate" class="input" type="date" value="${esc(dayKey)}" required>
+        </div>
+        <div class="field">
+          <label for="rcpSettlementMonth">Miesiąc rozliczeniowy</label>
+          <input id="rcpSettlementMonth" class="input" type="month" value="${esc(dayKey.slice(0, 7))}" required>
+          <div class="muted small">Wybierz miesiąc, którego dotyczy ta kwota. Możesz wskazać poprzedni miesiąc.</div>
+        </div>
         <div class="field">
           <label for="rcpSettlementAmount">Kwota</label>
           <input id="rcpSettlementAmount" class="input" type="number" inputmode="decimal" min="0.01" step="0.01" placeholder="0,00" required>
@@ -653,12 +665,19 @@
       const save = wrap.querySelector('[data-save]');
       const errorBox = wrap.querySelector('#rcpSettlementError');
       const amount = Number(String(wrap.querySelector('#rcpSettlementAmount').value || '').replace(',', '.'));
+      const paymentDate = wrap.querySelector('#rcpSettlementDate').value;
+      const period = wrap.querySelector('#rcpSettlementMonth').value;
       const note = wrap.querySelector('#rcpSettlementNote').value.trim() || null;
       const memberId = fixedMemberId || (ctx.membership.role === 'employee' ? ctx.membership.id : wrap.querySelector('#rcpSettlementMember')?.value);
 
       errorBox.style.display = 'none';
       if (!memberId) {
         errorBox.textContent = 'Wybierz pracownika.';
+        errorBox.style.display = 'block';
+        return;
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(paymentDate) || !/^\d{4}-(0[1-9]|1[0-2])$/.test(period)) {
+        errorBox.textContent = 'Podaj datę przekazania i miesiąc rozliczeniowy.';
         errorBox.style.display = 'block';
         return;
       }
@@ -677,7 +696,8 @@
           prefer: 'return=representation',
           body: {
             member_id: memberId,
-            settlement_date: dayKey,
+            settlement_date: paymentDate,
+            settlement_month: period + '-01',
             settlement_type: type,
             amount: Math.round(amount * 100) / 100,
             note,
@@ -710,6 +730,13 @@
       }
     });
 
+    const dateInput = wrap.querySelector('#rcpSettlementDate');
+    const monthInput = wrap.querySelector('#rcpSettlementMonth');
+    let manualPeriod = false;
+    monthInput.addEventListener('change', () => { manualPeriod = true; });
+    dateInput.addEventListener('change', () => {
+      if (!manualPeriod && dateInput.value) monthInput.value = dateInput.value.slice(0, 7);
+    });
     setTimeout(() => wrap.querySelector('#rcpSettlementAmount')?.focus(), 50);
   }
 
