@@ -171,18 +171,22 @@
   async function loadStatsData(ctx) {
     const fields = 'id,member_id,organization_id,first_name,last_name,started_at,ended_at,duration_minutes,hourly_rate,earnings,note,created_at,updated_at';
     let sessions;
+    let vacationDays;
     let employees = [];
+    const vacationFields = 'member_id,vacation_date,vacation_hours,hourly_rate,earnings,work_conflict';
 
     if (ctx.membership.role === 'admin') {
-      [sessions, employees] = await Promise.all([
+      [sessions, employees, vacationDays] = await Promise.all([
         apiAll(`work_sessions_with_earnings?select=${fields}&organization_id=eq.${encodeURIComponent(ctx.membership.organization_id)}&order=started_at.desc`),
-        api(`organization_members?select=id,first_name,last_name,active&organization_id=eq.${encodeURIComponent(ctx.membership.organization_id)}&role=eq.employee&order=first_name.asc,last_name.asc`)
+        api(`organization_members?select=id,first_name,last_name,active&organization_id=eq.${encodeURIComponent(ctx.membership.organization_id)}&role=eq.employee&order=first_name.asc,last_name.asc`),
+        apiAll(`vacation_days_with_earnings?select=${vacationFields}&organization_id=eq.${encodeURIComponent(ctx.membership.organization_id)}&order=vacation_date.desc,member_id.asc`)
       ]);
       employees = Array.isArray(employees) ? employees : [];
     } else {
-      sessions = await apiAll(
-        `work_sessions_with_earnings?select=${fields}&member_id=eq.${encodeURIComponent(ctx.membership.id)}&order=started_at.desc`
-      );
+      [sessions, vacationDays] = await Promise.all([
+        apiAll(`work_sessions_with_earnings?select=${fields}&member_id=eq.${encodeURIComponent(ctx.membership.id)}&order=started_at.desc`),
+        apiAll(`vacation_days_with_earnings?select=${vacationFields}&member_id=eq.${encodeURIComponent(ctx.membership.id)}&order=vacation_date.desc`)
+      ]);
       employees = [{
         id: ctx.membership.id,
         first_name: ctx.membership.first_name,
@@ -191,7 +195,7 @@
       }];
     }
 
-    return { sessions: Array.isArray(sessions) ? sessions : [], employees };
+    return { sessions: Array.isArray(sessions) ? sessions : [], vacationDays: Array.isArray(vacationDays) ? vacationDays : [], employees };
   }
 
   function employeeName(row) {
@@ -204,21 +208,36 @@
     return statsState.sessions.filter(s => s.member_id === statsState.filterMemberId);
   }
 
+  function selectedVacationDays() {
+    if (!statsState) return [];
+    return statsState.vacationDays.filter(v => !statsState.filterMemberId || v.member_id === statsState.filterMemberId);
+  }
+
+  function monthVacationDays(year, month) {
+    const key = `${year}-${String(month).padStart(2, '0')}`;
+    return selectedVacationDays().filter(v => String(v.vacation_date).slice(0, 7) === key);
+  }
+
   function monthKeyForSession(session) {
     const p = dateParts(session.started_at, statsState.ctx.timeZone);
     return `${p.year}-${String(p.month).padStart(2, '0')}`;
   }
 
-  function buildMonthRange(sessions) {
+  function buildMonthRange(sessions, vacations = []) {
     const now = dateParts(new Date().toISOString(), statsState.ctx.timeZone);
     let earliestYear = now.year;
     let earliestMonth = now.month;
 
-    if (sessions.length) {
-      const last = sessions[sessions.length - 1];
-      const p = dateParts(last.started_at, statsState.ctx.timeZone);
-      earliestYear = p.year;
-      earliestMonth = p.month;
+    const months = [
+      ...sessions.map(monthKeyForSession),
+      ...vacations.map(v => String(v.vacation_date).slice(0, 7))
+    ].filter(k => /^\d{4}-\d{2}$/.test(k)).sort();
+    if (months.length) {
+      const [y, m] = months[0].split('-').map(Number);
+      if (y < earliestYear || (y === earliestYear && m < earliestMonth)) {
+        earliestYear = y;
+        earliestMonth = m;
+      }
     }
 
     const result = [];
@@ -240,11 +259,19 @@
     return selectedSessions().filter(s => monthKeyForSession(s) === key);
   }
 
-  function monthSummary(list) {
-    const days = new Set(list.map(s => dateKey(s.started_at, statsState.ctx.timeZone)));
+  function monthSummary(list, vacations = []) {
+    const days = new Set(list.map(s => `${s.member_id}:${dateKey(s.started_at, statsState.ctx.timeZone)}`));
     const minutes = list.reduce((sum, s) => sum + Number(s.duration_minutes || 0), 0);
     const earnings = list.reduce((sum, s) => sum + Number(s.earnings || 0), 0);
-    return { days: days.size, minutes, earnings };
+    const paid = vacations.filter(v => !v.work_conflict && v.hourly_rate != null);
+    const vacationMinutes = paid.reduce((sum, v) => sum + 60 * Number(v.vacation_hours || 0), 0);
+    const vacationEarnings = vacations.reduce((sum, v) => sum + Number(v.earnings || 0), 0);
+    return { days: days.size, minutes, earnings, vacationDays: vacations.length, vacationMinutes, vacationEarnings,
+      vacationIssues: vacations.length - paid.length, totalMinutes: minutes + vacationMinutes, totalEarnings: earnings + vacationEarnings };
+  }
+
+  function vacationWarning(summary) {
+    return summary.vacationIssues ? `<div class="notice notice-error">Urlop wymaga sprawdzenia: ${summary.vacationIssues} dni (brak stawki lub wpis pracy w dniu urlopu). Nie doliczono tych dni.</div>` : '';
   }
 
   function filterToolbar() {
@@ -310,7 +337,7 @@
     statsState.view = 'months';
 
     const sessions = selectedSessions();
-    const months = buildMonthRange(sessions);
+    const months = buildMonthRange(sessions, selectedVacationDays());
     const now = dateParts(new Date().toISOString(), statsState.ctx.timeZone);
     const byYear = new Map();
 
@@ -322,7 +349,7 @@
     const yearsHtml = [...byYear.entries()].map(([year, items]) => {
       const monthHtml = items.map(({ year: y, month }) => {
         const list = monthSessions(y, month);
-        const sum = monthSummary(list);
+        const sum = monthSummary(list, monthVacationDays(y, month));
         const current = y === now.year && month === now.month;
         return `
           <button class="rcp-month-card" type="button" data-stats-month="${y}-${month}">
@@ -330,7 +357,7 @@
               <span class="rcp-month-icon">📅</span>
               <span>${MONTHS[month - 1]}${current ? ' <b>(teraz)</b>' : ''}</span>
             </div>
-            <div class="rcp-month-meta">${sum.days} dni · ${hhmm(sum.minutes)}</div>
+            <div class="rcp-month-meta">${sum.days} dni pracy · ${hhmm(sum.minutes)}<div class="rcp-stats-vacation-meta">Urlop: ${sum.vacationDays} dni · ${hhmm(sum.vacationMinutes)}</div></div>
           </button>`;
       }).join('');
 
@@ -368,8 +395,14 @@
     statsState.screen.dataset.statsViewerRole = statsState.ctx.membership.role;
 
     const list = monthSessions(year, month);
-    const summary = monthSummary(list);
+    const vacations = monthVacationDays(year, month);
+    const summary = monthSummary(list, vacations);
     const sessionsByDay = new Map();
+    const vacationsByDay = new Map();
+    for (const v of vacations) {
+      if (!vacationsByDay.has(v.vacation_date)) vacationsByDay.set(v.vacation_date, []);
+      vacationsByDay.get(v.vacation_date).push(v);
+    }
 
     for (const s of list) {
       const key = dateKey(s.started_at, statsState.ctx.timeZone);
@@ -387,20 +420,24 @@
     for (let day = 1; day <= daysInMonth; day += 1) {
       const key = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
       const worked = sessionsByDay.has(key);
+      const onVacation = vacationsByDay.has(key);
       const isToday = key === today;
       const classes = ['rcp-cal-day'];
       if (worked) classes.push('rcp-cal-worked');
+      if (onVacation) classes.push('rcp-cal-vacation');
       if (isToday) classes.push('rcp-cal-today');
 
       cells.push(`
-        <button class="${classes.join(' ')}" type="button" data-stats-day="${key}" aria-label="${esc(fullDateLabel(key))}">
+        <button class="${classes.join(' ')}" type="button" data-stats-day="${key}" aria-label="${esc(fullDateLabel(key) + (worked ? ', praca' : '') + (onVacation ? ', urlop' : ''))}">
           <span>${day}</span>
           ${worked && sessionsByDay.get(key).length > 1 ? `<small>${sessionsByDay.get(key).length}</small>` : ''}
         </button>`);
     }
 
-    const earningsLine = list.some(s => s.earnings != null)
-      ? `<div>Kwota: <b>${fmtMoney(summary.earnings)}</b></div>`
+    const earningsLine = list.some(s => s.earnings != null) || vacations.some(v => v.earnings != null)
+      ? `<div>Wynagrodzenie za pracę: <b>${fmtMoney(summary.earnings)}</b></div>
+         <div>Wynagrodzenie za urlop: <b>${fmtMoney(summary.vacationEarnings)}</b></div>
+         <div class="rcp-stats-total">Łącznie zarobione: <b>${fmtMoney(summary.totalEarnings)}</b></div>`
       : '';
 
     statsState.screen.innerHTML = `
@@ -410,10 +447,15 @@
         <div class="rcp-calendar-card">
           <div class="rcp-calendar-weekdays">${WEEKDAYS.map(d => `<div>${d}</div>`).join('')}</div>
           <div class="rcp-calendar-grid">${cells.join('')}</div>
+          <div class="rcp-stats-legend"><span>🟢 Praca</span><span>🟠 Urlop</span><span>◐ Praca i urlop</span></div>
           <div class="rcp-calendar-summary">
             <div>Dni pracy: <b>${summary.days}</b></div>
-            <div>Czas: <b>${hhmm(summary.minutes)}</b></div>
+            <div>Dni urlopu: <b>${summary.vacationDays}</b></div>
+            <div>Godziny przepracowane: <b>${hhmm(summary.minutes)}</b></div>
+            <div>Godziny urlopowe: <b>${hhmm(summary.vacationMinutes)}</b></div>
+            <div class="rcp-stats-total">Łącznie godzin płatnych: <b>${hhmm(summary.totalMinutes)}</b></div>
             ${earningsLine}
+            ${vacationWarning(summary)}
           </div>
         </div>
         <button class="btn btn-light btn-block rcp-stats-bottom-back" type="button" data-stats-back="months">← Powrót do statystyk</button>
@@ -421,7 +463,7 @@
 
     bindCommon();
     statsState.screen.querySelectorAll('[data-stats-day]').forEach(btn => {
-      btn.addEventListener('click', () => openDayDetails(btn.dataset.statsDay, sessionsByDay.get(btn.dataset.statsDay) || []));
+      btn.addEventListener('click', () => openDayDetails(btn.dataset.statsDay, sessionsByDay.get(btn.dataset.statsDay) || [], vacationsByDay.get(btn.dataset.statsDay) || []));
     });
   }
 
@@ -459,9 +501,11 @@
     return `<div><b>GPS końca:</b> ${esc(labels[row.stop_location_status] || row.stop_location_status)}</div>`;
   }
 
-  async function openDayDetails(dayKey, sessions) {
+  async function openDayDetails(dayKey, sessions, vacations = []) {
     if (document.getElementById('rcpStatsDayDialog')) return;
 
+    const summary = monthSummary(sessions, vacations);
+    const { ctx, employees } = statsState;
     const wrap = document.createElement('div');
     wrap.id = 'rcpStatsDayDialog';
     wrap.className = 'dialog-backdrop rcp-stats-day-backdrop';
@@ -470,37 +514,49 @@
         <div class="section-head">
           <div>
             <h3 style="margin:0">${esc(fullDateLabel(dayKey))}</h3>
-            <div class="muted small">${sessions.length ? 'Ładowanie szczegółów…' : 'Brak wpisów czasu pracy.'}</div>
+            <div class="muted small">${sessions.length || vacations.length ? 'Ładowanie szczegółów…' : 'Brak wpisów czasu pracy i urlopu.'}</div>
           </div>
           <button class="mini-btn" type="button" data-day-close>Zamknij</button>
         </div>
-        <div id="rcpStatsDayContent">${sessions.length ? '<div class="spinner"></div>' : ''}</div>
+        <div id="rcpStatsDayContent">${sessions.length || vacations.length ? '<div class="spinner"></div>' : ''}</div>
       </div>`;
     wrap.dataset.dayKey = dayKey;
     wrap.dataset.statsFilterMemberId = statsState.filterMemberId || '';
-    wrap.dataset.statsViewerRole = statsState.ctx.membership.role;
+    wrap.dataset.statsViewerRole = ctx.membership.role;
     document.body.appendChild(wrap);
 
     const close = () => wrap.remove();
     wrap.querySelector('[data-day-close]').addEventListener('click', close);
     wrap.addEventListener('click', e => { if (e.target === wrap) close(); });
 
-    if (!sessions.length) return;
+    if (!sessions.length && !vacations.length) return;
 
     let gps = new Map();
     try {
       gps = await gpsForSessions(sessions.map(s => s.id));
     } catch (_) {}
 
-    const totalMinutes = sessions.reduce((sum, s) => sum + Number(s.duration_minutes || 0), 0);
-    const totalEarnings = sessions.reduce((sum, s) => sum + Number(s.earnings || 0), 0);
-    const hasEarnings = sessions.some(s => s.earnings != null);
+    if (!wrap.isConnected) return;
+    const hasEarnings = sessions.some(s => s.earnings != null) || vacations.some(v => v.earnings != null);
+    const vacationCards = vacations.map(v => {
+      const person = employees.find(m => m.id === v.member_id);
+      const who = ctx.membership.role === 'admin' ? `<div class="rcp-detail-person">${esc(employeeName(person))}</div>` : '';
+      const issue = v.work_conflict ? 'Wpis pracy w dniu urlopu – wymaga sprawdzenia.' : v.hourly_rate == null ? 'Brak stawki – wymaga sprawdzenia.' : '';
+      return `<div class="rcp-day-entry rcp-stats-vacation-entry">
+        ${who}<div class="rcp-stats-vacation-meta"><b>🏖️ URLOP</b></div>
+        <div class="rcp-detail-grid">
+          <div><b>Godziny płatne:</b> ${hhmm(issue ? 0 : Number(v.vacation_hours || 0) * 60)}</div>
+          <div><b>Stawka:</b> ${v.hourly_rate == null ? '—' : fmtMoney(v.hourly_rate) + '/h'}</div>
+          <div><b>Wynagrodzenie:</b> ${fmtMoney(v.earnings)}</div>
+        </div>${issue ? `<div class="notice notice-error">${esc(issue)}</div>` : ''}
+      </div>`;
+    }).join('');
 
     const cards = sessions
       .slice()
       .sort((a, b) => new Date(a.started_at) - new Date(b.started_at))
       .map(s => {
-        const who = statsState.ctx.membership.role === 'admin'
+        const who = ctx.membership.role === 'admin'
           ? `<div class="rcp-detail-person">${esc(employeeName(s))}</div>`
           : '';
         const rate = s.hourly_rate == null ? '' : `<div><b>Stawka:</b> ${fmtMoney(s.hourly_rate)}/h</div>`;
@@ -510,8 +566,8 @@
           <div class="rcp-day-entry">
             ${who}
             <div class="rcp-detail-grid">
-              <div><b>Start:</b> ${timeLabel(s.started_at, statsState.ctx.timeZone)}</div>
-              <div><b>Koniec:</b> ${s.ended_at ? timeLabel(s.ended_at, statsState.ctx.timeZone) : '<span class="rcp-live">TRWA</span>'}</div>
+              <div><b>Start:</b> ${timeLabel(s.started_at, ctx.timeZone)}</div>
+              <div><b>Koniec:</b> ${s.ended_at ? timeLabel(s.ended_at, ctx.timeZone) : '<span class="rcp-live">TRWA</span>'}</div>
               <div><b>Czas:</b> ${hhmm(s.duration_minutes)}</div>
               ${rate}
               ${amount}
@@ -521,13 +577,15 @@
           </div>`;
       }).join('');
 
-    wrap.querySelector('.muted.small').textContent = `${sessions.length} ${sessions.length === 1 ? 'wpis' : 'wpisy'} · ${hhmm(totalMinutes)}`;
+    wrap.querySelector('.muted.small').textContent = `Praca: ${sessions.length} wpisów · Urlop: ${vacations.length} dni`;
     wrap.querySelector('#rcpStatsDayContent').innerHTML = `
       <div class="rcp-day-summary">
-        <div><span>Łączny czas</span><b>${hhmm(totalMinutes)}</b></div>
-        ${hasEarnings ? `<div><span>Łączna kwota</span><b>${fmtMoney(totalEarnings)}</b></div>` : ''}
+        <div><span>Czas pracy</span><b>${hhmm(summary.minutes)}</b></div>
+        <div><span>Urlop płatny</span><b>${hhmm(summary.vacationMinutes)}</b></div>
+        <div><span>Łączny czas płatny</span><b>${hhmm(summary.totalMinutes)}</b></div>
+        ${hasEarnings ? `<div><span>Łączna kwota</span><b>${fmtMoney(summary.totalEarnings)}</b></div>` : ''}
       </div>
-      <div class="rcp-day-entry-list">${cards}</div>`;
+      <div class="rcp-day-entry-list">${cards}${vacationCards}</div>`;
   }
 
   function closeStats() {
@@ -559,6 +617,7 @@
         ctx,
         screen,
         sessions: data.sessions,
+        vacationDays: data.vacationDays,
         employees: data.employees,
         filterMemberId: '',
         view: 'months',
