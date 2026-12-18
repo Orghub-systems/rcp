@@ -145,6 +145,7 @@
     data.sessions
       .filter(s => s.member_id === memberId)
       .forEach(s => keys.add(monthKeyFromIso(s.started_at, timeZone)));
+    data.vacationDays.filter(s => s.member_id === memberId).forEach(s => keys.add(String(s.vacation_date || '').slice(0, 7)));
     data.settlements
       .filter(s => s.member_id === memberId)
       .forEach(s => keys.add(String(s.settlement_date || '').slice(0, 7)));
@@ -154,6 +155,7 @@
   function allMonthKeys(data, timeZone) {
     const keys = new Set([currentMonthKey(timeZone)]);
     data.sessions.forEach(s => keys.add(monthKeyFromIso(s.started_at, timeZone)));
+    data.vacationDays.forEach(s => keys.add(String(s.vacation_date || '').slice(0, 7)));
     data.settlements.forEach(s => keys.add(String(s.settlement_date || '').slice(0, 7)));
     return [...keys].filter(Boolean).sort().reverse();
   }
@@ -216,12 +218,14 @@
     let employees;
     let sessions;
     let settlements;
+    let vacationDays;
 
     if (ctx.membership.role === 'admin') {
-      [employees, sessions, settlements] = await Promise.all([
+      [employees, sessions, settlements, vacationDays] = await Promise.all([
         api(`organization_members?select=id,user_id,first_name,last_name,active&organization_id=eq.${encodeURIComponent(ctx.membership.organization_id)}&role=eq.employee&order=first_name.asc,last_name.asc`),
         apiAll(`work_sessions_with_earnings?select=id,member_id,earnings,started_at,ended_at&organization_id=eq.${encodeURIComponent(ctx.membership.organization_id)}&order=started_at.desc`),
-        apiAll(`employee_settlements?select=id,member_id,settlement_date,settlement_type,amount,note,created_by,created_at&order=settlement_date.desc,created_at.desc`)
+        apiAll(`employee_settlements?select=id,member_id,settlement_date,settlement_type,amount,note,created_by,created_at&order=settlement_date.desc,created_at.desc`),
+        apiAll(`vacation_days_with_earnings?select=member_id,vacation_date,vacation_hours,hourly_rate,earnings,work_conflict&organization_id=eq.${encodeURIComponent(ctx.membership.organization_id)}&order=vacation_date.desc,member_id.asc`)
       ]);
     } else {
       employees = [{
@@ -231,29 +235,36 @@
         last_name: ctx.membership.last_name,
         active: true
       }];
-      [sessions, settlements] = await Promise.all([
+      [sessions, settlements, vacationDays] = await Promise.all([
         apiAll(`work_sessions_with_earnings?select=id,member_id,earnings,started_at,ended_at&member_id=eq.${encodeURIComponent(ctx.membership.id)}&order=started_at.desc`),
-        apiAll(`employee_settlements?select=id,member_id,settlement_date,settlement_type,amount,note,created_by,created_at&member_id=eq.${encodeURIComponent(ctx.membership.id)}&order=settlement_date.desc,created_at.desc`)
+        apiAll(`employee_settlements?select=id,member_id,settlement_date,settlement_type,amount,note,created_by,created_at&member_id=eq.${encodeURIComponent(ctx.membership.id)}&order=settlement_date.desc,created_at.desc`),
+        apiAll(`vacation_days_with_earnings?select=member_id,vacation_date,vacation_hours,hourly_rate,earnings,work_conflict&member_id=eq.${encodeURIComponent(ctx.membership.id)}&order=vacation_date.desc`)
       ]);
     }
 
     const value = {
       employees: Array.isArray(employees) ? employees : [],
       sessions: Array.isArray(sessions) ? sessions : [],
-      settlements: Array.isArray(settlements) ? settlements : []
+      settlements: Array.isArray(settlements) ? settlements : [],
+      vacationDays: Array.isArray(vacationDays) ? vacationDays : []
     };
     financeCache = { key, at: Date.now(), value };
     return value;
   }
 
   function summarizeMember(memberId, data, monthKey = '', timeZone = 'Europe/Warsaw') {
-    const earned = data.sessions
+    const workEarned = data.sessions
       .filter(s =>
         s.member_id === memberId &&
         (!monthKey || monthKeyFromIso(s.started_at, timeZone) === monthKey)
       )
       .reduce((sum, s) => sum + Number(s.earnings || 0), 0);
 
+    const vacation = data.vacationDays.filter(s => s.member_id === memberId && (!monthKey || String(s.vacation_date || '').startsWith(monthKey)));
+    const vacationEarned = vacation.reduce((sum, s) => sum + Number(s.earnings || 0), 0);
+    const vacationHours = vacation.filter(s => !s.work_conflict && s.hourly_rate != null).reduce((sum, s) => sum + Number(s.vacation_hours || 0), 0);
+    const vacationIssues = vacation.filter(s => s.work_conflict || s.hourly_rate == null).length;
+    const earned = workEarned + vacationEarned;
     const own = data.settlements.filter(s =>
       s.member_id === memberId &&
       (!monthKey || String(s.settlement_date || '').startsWith(monthKey))
@@ -262,7 +273,12 @@
     const payouts = own.filter(s => s.settlement_type === 'payout').reduce((sum, s) => sum + Number(s.amount || 0), 0);
     const balance = earned - advances - payouts;
 
-    return { earned, advances, payouts, paid: advances + payouts, balance };
+    return { earned, workEarned, vacationEarned, vacationHours, vacationIssues, advances, payouts, paid: advances + payouts, balance };
+  }
+
+  function vacationSummaryHtml(summary) {
+    return `<div class="small muted" style="margin-top:8px">Praca: <b>${fmtMoney(summary.workEarned)}</b> · Urlop płatny: <b>${fmtMoney(summary.vacationEarned)}</b> (${summary.vacationHours} h)</div>` +
+      (summary.vacationIssues ? '<div class="notice notice-error">Urlop wymaga sprawdzenia: brak stawki lub wpis pracy w dniu urlopu (' + summary.vacationIssues + ' dni). Nie doliczono tych dni.</div>' : '');
   }
 
   function balanceSummaryHtml(summary, compact = false) {
@@ -272,7 +288,7 @@
         <div class="rcp-balance-compact ${state.cls}">
           <span>${state.label}</span>
           <b>${fmtMoney(Math.abs(summary.balance))}</b>
-        </div>`;
+        </div>${vacationSummaryHtml(summary)}`;
     }
 
     return `
@@ -281,7 +297,7 @@
         <div><span>Zaliczki</span><b>${fmtMoney(summary.advances)}</b></div>
         <div><span>Wypłaty</span><b>${fmtMoney(summary.payouts)}</b></div>
         <div class="rcp-balance-main ${state.cls}"><span>${state.label}</span><b>${fmtMoney(Math.abs(summary.balance))}</b></div>
-      </div>`;
+      </div>${vacationSummaryHtml(summary)}`;
   }
 
   async function addEmployeeDashboard(ctx) {
@@ -336,7 +352,7 @@
         const state = balanceLabel(summary.balance);
         return `
           <button type="button" class="rcp-admin-balance-row" data-settlement-member="${member.id}">
-            <span class="rcp-admin-balance-name">${esc(employeeName(member))}<span class="row-sub" style="display:block;margin-top:3px">Zarobione ${fmtMoney(summary.earned)} · Zaliczki ${fmtMoney(summary.advances)} · Wypłaty ${fmtMoney(summary.payouts)}</span></span>
+            <span class="rcp-admin-balance-name">${esc(employeeName(member))}<span class="row-sub" style="display:block;margin-top:3px">Zarobione ${fmtMoney(summary.earned)} (w tym urlop ${fmtMoney(summary.vacationEarned)}) · Zaliczki ${fmtMoney(summary.advances)} · Wypłaty ${fmtMoney(summary.payouts)}</span></span>
             <span class="rcp-admin-balance-value ${state.cls}">${esc(state.label)}: <b>${fmtMoney(Math.abs(summary.balance))}</b></span>
           </button>`;
       }).join('');
@@ -416,7 +432,7 @@
           <button type="button" class="rcp-settlement-person-card" data-member="${member.id}">
             <div>
               <div class="row-title">${esc(employeeName(member))}</div>
-              <div class="row-sub">Zarobione: ${fmtMoney(summary.earned)} · Zaliczki: ${fmtMoney(summary.advances)} · Wypłaty: ${fmtMoney(summary.payouts)}</div>
+              <div class="row-sub">Zarobione: ${fmtMoney(summary.earned)} (w tym urlop ${fmtMoney(summary.vacationEarned)}) · Zaliczki: ${fmtMoney(summary.advances)} · Wypłaty: ${fmtMoney(summary.payouts)}</div>
             </div>
             <div class="rcp-balance-compact ${state.cls}">
               <span>${state.label}</span><b>${fmtMoney(Math.abs(summary.balance))}</b>
@@ -447,7 +463,7 @@
     screen.innerHTML = `
       <div class="rcp-stats-shell">
         ${moduleHeader('Rozliczenie', 'Miesiąc po miesiącu · wszyscy pracownicy')}
-        <div class="notice notice-info" style="margin-top:0">Każdy miesiąc jest liczony osobno: <b>Zarobione − Zaliczki − Wypłaty = Do wypłaty</b>.</div>
+        <div class="notice notice-info" style="margin-top:0">Każdy miesiąc jest liczony osobno: <b>Praca + płatny urlop − Zaliczki − Wypłaty = Do wypłaty</b>.</div>
         ${monthsHtml}
       </div>`;
     screen.querySelector('[data-settlement-close]').addEventListener('click', close);
@@ -513,7 +529,7 @@
     screen.innerHTML = `
       <div class="rcp-stats-shell">
         ${header}
-        <div class="notice notice-info" style="margin-top:0">Każdy miesiąc jest liczony oddzielnie: <b>Zarobione − Zaliczki − Wypłaty = Do wypłaty</b>.</div>
+        <div class="notice notice-info" style="margin-top:0">Każdy miesiąc jest liczony oddzielnie: <b>Praca + płatny urlop − Zaliczki − Wypłaty = Do wypłaty</b>.</div>
         ${monthsHtml}
       </div>`;
 
