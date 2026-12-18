@@ -99,7 +99,7 @@
     let advances = [];
     if (ids.length) {
       advances = await api(
-        `employee_settlements?select=id,member_id,settlement_date,amount,note,created_at&settlement_type=eq.advance&member_id=in.(${ids.join(',')})&order=settlement_date.desc,created_at.desc&limit=300`
+        `employee_settlements?select=id,member_id,settlement_date,settlement_month,amount,note,created_at&settlement_type=eq.advance&member_id=in.(${ids.join(',')})&order=settlement_date.desc,created_at.desc&limit=300`
       );
     }
     return { employees: list, advances: Array.isArray(advances) ? advances : [] };
@@ -116,7 +116,7 @@
         <div class="row" style="align-items:center;gap:10px">
           <div class="row-main">
             <div class="row-title">${esc(fullName(member))}</div>
-            <div class="row-sub">${esc(dateLabel(row.settlement_date))} · <b>${esc(fmtMoney(row.amount))}</b>${row.note ? ` · ${esc(row.note)}` : ''}</div>
+            <div class="row-sub">${esc(dateLabel(row.settlement_date))} · za ${esc((row.settlement_month || row.settlement_date).slice(0, 7))} · <b>${esc(fmtMoney(row.amount))}</b>${row.note ? ` · ${esc(row.note)}` : ''}</div>
           </div>
           <button class="mini-btn" type="button" data-edit-advance="${esc(row.id)}">Edytuj</button>
         </div>`;
@@ -142,8 +142,12 @@
         <h3 style="margin-top:0">Edytuj zaliczkę</h3>
         <div class="form-grid">
           <div class="field">
-            <label for="rcpAdvanceEditDate">Data</label>
+            <label for="rcpAdvanceEditDate">Data przekazania pieniędzy</label>
             <input id="rcpAdvanceEditDate" class="input" type="date" value="${esc(row.settlement_date)}" required>
+          </div>
+          <div class="field">
+            <label for="rcpAdvanceEditMonth">Miesiąc rozliczeniowy</label>
+            <input id="rcpAdvanceEditMonth" class="input" type="month" value="${esc((row.settlement_month || row.settlement_date).slice(0, 7))}" required>
           </div>
           <div class="field">
             <label for="rcpAdvanceEditAmount">Kwota</label>
@@ -170,12 +174,13 @@
       const save = form.querySelector('[data-save]');
       const error = form.querySelector('#rcpAdvanceEditError');
       const settlement_date = form.querySelector('#rcpAdvanceEditDate').value;
+      const period = form.querySelector('#rcpAdvanceEditMonth').value;
       const amount = Number(form.querySelector('#rcpAdvanceEditAmount').value);
       const noteRaw = form.querySelector('#rcpAdvanceEditNote').value.trim();
       error.style.display = 'none';
 
-      if (!settlement_date) {
-        error.textContent = 'Podaj datę zaliczki.';
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(settlement_date) || !/^\d{4}-(0[1-9]|1[0-2])$/.test(period)) {
+        error.textContent = 'Podaj datę przekazania i miesiąc rozliczeniowy.';
         error.style.display = 'block';
         return;
       }
@@ -191,10 +196,12 @@
         const updated = await api(`employee_settlements?id=eq.${encodeURIComponent(row.id)}`, {
           method: 'PATCH',
           prefer: 'return=representation',
-          body: { settlement_date, amount, note: noteRaw || null }
+          body: { settlement_date, settlement_month: period + '-01', amount, note: noteRaw || null }
         });
         const fresh = Array.isArray(updated) ? updated[0] : null;
-        row.settlement_date = fresh?.settlement_date || settlement_date;
+        if (!fresh) throw new Error('Nie udało się zapisać zaliczki lub brak uprawnień.');
+        row.settlement_date = fresh.settlement_date;
+        row.settlement_month = fresh.settlement_month;
         row.amount = fresh?.amount ?? amount;
         row.note = fresh?.note ?? (noteRaw || null);
         dirty = true;
@@ -220,7 +227,7 @@
     wrap.innerHTML = `
       <div class="dialog" style="max-width:720px;max-height:88vh;overflow:auto">
         <div class="section-head">
-          <div><h3 style="margin:0">Edytuj zaliczki</h3><div class="muted small">Zmiana daty, kwoty lub opisu zapisanej zaliczki.</div></div>
+          <div><h3 style="margin:0">Edytuj zaliczki</h3><div class="muted small">Zmiana daty przekazania, miesiąca rozliczeniowego, kwoty lub opisu zaliczki.</div></div>
           <button class="btn btn-light" type="button" data-close>Zamknij</button>
         </div>
         <div id="rcpAdvanceEditList"><div class="spinner"></div></div>
